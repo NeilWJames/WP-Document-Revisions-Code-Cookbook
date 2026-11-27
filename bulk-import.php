@@ -1,7 +1,7 @@
 <?php
 /**
 Description: Example code to show how to bulk import a directory of files into WP Document Revisions
-Version: 0.1
+Version: 0.2
 Author: Benjamin J. Balter
 Author URI: http://ben.balter.com
 License: GPL2
@@ -50,23 +50,6 @@ function wpdr_get_files( $directory, $extension ) {
 	return glob( $directory . '*.' . $extension );
 }
 
-/**
- *  Helper function to rewrites uploaded revisions filename with secure hash to mask true location.
- *
- * @param array $file file data from WP.
- * @return array $file file with new filename
- */
-function filename_rewrite( $file ) {
-	$extension = pathinfo( $file['name'], PATHINFO_EXTENSION );
-
-	$file['name'] = md5( $file['name'] . microtime() ) . '.' . $extension;
-
-	return $file;
-}
-
-// MD5 output file name.
-add_filter( 'bulk_import_prefilter', 'filename_rewrite' );
-
 // set current user.
 wp_set_current_user( $author );
 
@@ -77,7 +60,35 @@ if ( ! $wpdr ) {
 	$wpdr = new WP_Document_Revisions();
 }
 
-// rename images.
+// MD5 output file name.
+add_filter( 'bulk_import_prefilter', 'filename_rewrite' );
+
+// set a global for setting the filename and URL within the upload process.
+global $doc_id;
+
+/**
+ *  Helper function to rewrites uploaded revisions filename with secure hash to mask true location.
+ *
+ * @param array $file file data from WP.
+ * @return array $file file with new filename
+ */
+function filename_rewrite( $file ) {
+	global $wpdr, $doc_id;
+	// store original file name.
+	$orig_filename = $file['name'];
+
+	$file['name'] = $wpdr::random_file_name() . $wpdr->get_extension( $file['name'] );
+
+	// run user filter on filename.
+	$file = apply_filters( 'document_internal_filename', $file, $orig_filename );
+
+	// run optional user action.
+	do_action( 'document_upload_start', $file, $doc_id, $orig_filename );
+
+	return $file;
+}
+
+// rename images generated from pdf.
 add_filter( 'wp_generate_attachment_metadata', array( $wpdr, 'hide_doc_attach_slug' ), 10, 3 );
 
 /**
@@ -101,9 +112,6 @@ function document_upload_dir_filter( $dir ) {
 // set document library path.
 add_filter( 'upload_dir', 'document_upload_dir_filter' );
 
-// set a global for setting the URL within the upload process.
-global $doc_id;
-
 /**
  * Hide the name in the URL.
  *
@@ -126,9 +134,14 @@ $files = wpdr_get_files( $import_directory, $extension );
 // loop through.
 foreach ( $files as $file ) {
 	// cleanup filename to title.
-	$doc_name = str_replace( '-', ' ', basename( $file ) );
-	$doc_name = str_replace( '.' . $extension, '', $doc_name );
-	$doc_name = ucwords( $doc_name );
+	$doc_name = ucwords( str_replace( '-', ' ', pathinfo( $file, PATHINFO_FILENAME ) ) );
+
+	// work on a temporary copy so the original survives any failure.
+	$tmp_file = wp_tempnam( basename( $file ) );
+	if ( ! $tmp_file || ! copy( $file, $tmp_file ) ) {
+		echo '<p>' . esc_html( "$file could not be copied - skipped" ) . '</p>';
+		continue;
+	}
 
 	// build post array and insert post.
 	$doc    = array(
@@ -139,42 +152,60 @@ foreach ( $files as $file ) {
 		'post_excerpt' => $revision_message,
 		'post_type'    => 'document',
 	);
-	$doc_id = wp_insert_post( $doc );
+	$doc_id = wp_insert_post( $doc, true );
+
+	if ( is_wp_error( $doc_id ) ) {
+		@unlink( $tmp_file );
+		echo '<p>' . esc_html( "$file: document not created - " . $doc_id->get_error_message() ) . '</p>';
+		continue;
+	}
 
 	// if initial workflow state is set, set it in post.
 	if ( $workflow_state ) {
 		wp_set_post_terms( $doc_id, array( $workflow_state ), 'workflow_state' );
 	}
 
-	// build attachment array and insert.
+	// attachment from the temporary copy; WP unlinks $tmp_file once copied.
 	$wp_filetype = wp_check_filetype( basename( $file ), null );
 	$_FILES[0]   = array(
 		'name'     => basename( $file ),
 		'type'     => $wp_filetype['type'],
-		'tmp_name' => $file,
-		'size'     => filesize( $file ),
+		'tmp_name' => $tmp_file,
+		'error'    => 0,
+		'size'     => filesize( $tmp_file ),
 	);
-
-	// attachment overrides.
-	$attachment = array();
 
 	$overrides = array(
 		'test_form' => false,
 		'action'    => 'bulk_import',
 	);
 
-	$attach_id = media_handle_upload( 0, $doc_id, $attachment, $overrides );
+	$attach_id = media_handle_upload( 0, $doc_id, array(), $overrides );
 
-	if ( $attach_id instanceof WP_Error ) {
-		wp_die( 'Error to load Attachment' );
+	if ( is_wp_error( $attach_id ) ) {
+		if ( file_exists( $tmp_file ) ) {
+			@unlink( $tmp_file );
+		}
+		wp_delete_post( $doc_id, true );
+		echo '<p>' . esc_html( "$file: attachment failed - " . $attach_id->get_error_message() ) . '</p>';
+		continue;
 	}
 
 	// store attachment ID as post content.
-	$doc = array(
-		'ID'           => $doc_id,
-		'post_content' => $wpdr->format_doc_id( $attach_id ),
+	wp_update_post(
+		array(
+			'ID'           => $doc_id,
+			'post_content' => $wpdr->format_doc_id( $attach_id ),
+		)
 	);
-	wp_update_post( $doc );
+
+	update_post_meta( $doc_id, '_document_attachment_id', $attach_id );
+
+	// run optional user action.
+	do_action( 'document_upload_end', $attach_id, $doc_id );
+
+	// everything succeeded - remove the original.
+	unlink( $file );
 
 	// debug info.
 	echo '<p>' . esc_html( "$file added as $doc_name" ) . '</p>';
