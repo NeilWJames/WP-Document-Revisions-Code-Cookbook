@@ -155,7 +155,7 @@ foreach ( $files as $file ) {
 	$doc_id = wp_insert_post( $doc, true );
 
 	if ( is_wp_error( $doc_id ) ) {
-		@unlink( $tmp_file );
+		wp_delete_file( $tmp_file );
 		echo '<p>' . esc_html( "$file: document not created - " . $doc_id->get_error_message() ) . '</p>';
 		continue;
 	}
@@ -184,7 +184,7 @@ foreach ( $files as $file ) {
 
 	if ( is_wp_error( $attach_id ) ) {
 		if ( file_exists( $tmp_file ) ) {
-			@unlink( $tmp_file );
+			wp_delete_file( $tmp_file );
 		}
 		wp_delete_post( $doc_id, true );
 		echo '<p>' . esc_html( "$file: attachment failed - " . $attach_id->get_error_message() ) . '</p>';
@@ -205,7 +205,7 @@ foreach ( $files as $file ) {
 	do_action( 'document_upload_end', $attach_id, $doc_id );
 
 	// everything succeeded - remove the original.
-	unlink( $file );
+	wp_delete_file( $file );
 
 	// debug info.
 	echo '<p>' . esc_html( "$file added as $doc_name" ) . '</p>';
